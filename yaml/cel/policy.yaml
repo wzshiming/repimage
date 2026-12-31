@@ -1,14 +1,15 @@
-# 使用 CEL (MutatingAdmissionPolicy) 替换镜像地址，不需要部署 webhook。
-# 要求 Kubernetes >= 1.36
+# Rewrite pod images with CEL (MutatingAdmissionPolicy), no webhook needed.
+# Requires Kubernetes >= 1.36
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: repimage
   namespace: kube-system
 data:
-  # 镜像前缀，可以带路径，例如 harbor.example.com/mirror
+  # Mirror prefix, may include a path, e.g. harbor.example.com/mirror
+  # An empty value disables rewriting
   prefix: m.daocloud.io
-  # 逗号分隔的忽略域名，例如 myregistry.example.com,private.registry.local
+  # Comma-separated domains to leave unprefixed, e.g. myregistry.example.com,private.registry.local
   ignoreDomains: ""
 ---
 apiVersion: admissionregistration.k8s.io/v1
@@ -29,11 +30,17 @@ spec:
   - name: not-skipped
     expression: >-
       object.metadata.?annotations[?'repimage.kubernetes.io/skip'].orValue('') != 'true'
+  - name: has-prefix
+    expression: >-
+      params.data.?prefix.orValue('') != ''
   failurePolicy: Ignore
   reinvocationPolicy: IfNeeded
   variables:
   - name: prefix
-    expression: params.data.prefix
+    expression: >-
+      params.data.prefix.endsWith('/')
+        ? params.data.prefix.substring(0, params.data.prefix.size() - 1)
+        : params.data.prefix
   - name: ignoreDomains
     expression: >-
       params.data.?ignoreDomains.orValue('').split(',').map(d, d.trim())
@@ -41,7 +48,14 @@ spec:
     expression: >-
       object.spec.containers.map(c, c.image) +
       object.spec.?initContainers.orValue([]).map(c, c.image)
-  # 补全成 域名/仓库 的完整形式
+  # On UPDATE, images that did not change are kept as they are, so that
+  # editing an existing pod (e.g. its labels) does not restart its containers
+  - name: oldImages
+    expression: >-
+      request.operation != 'UPDATE' ? [] :
+      oldObject.spec.containers.map(c, c.image) +
+      oldObject.spec.?initContainers.orValue([]).map(c, c.image)
+  # Expand to the fully qualified domain/repository form
   - name: normalized
     expression: >-
       variables.images.map(i, {
@@ -55,14 +69,14 @@ spec:
     expression: >-
       variables.normalized.map(n, {
         'from': n.from,
-        'to': n.from.startsWith(variables.prefix + '/') ? n.from
+        'to': n.from in variables.oldImages || n.from.startsWith(variables.prefix + '/') ? n.from
           : n.full.split('/')[0] in variables.ignoreDomains ? n.full
           : variables.prefix + '/' + n.full
       })
   mutations:
   - patchType: ApplyConfiguration
     applyConfiguration:
-      # containers 按 name 合并，只会修改 image 字段
+      # Containers are merged by name, so only the image field changes
       expression: >-
         Object{
           spec: Object.spec{
