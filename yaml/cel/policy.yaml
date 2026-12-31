@@ -30,9 +30,13 @@ spec:
   - name: not-skipped
     expression: >-
       object.metadata.?annotations[?'repimage.kubernetes.io/skip'].orValue('') != 'true'
-  - name: has-prefix
+  # Skip when every image already has the prefix (or no prefix is set)
+  - name: needs-prefix
     expression: >-
-      params.data.?prefix.orValue('') != ''
+      params.data.?prefix.orValue('') != '' &&
+      (object.spec.containers.map(c, c.image) +
+      object.spec.?initContainers.orValue([]).map(c, c.image)).exists(i,
+      !i.startsWith(params.data.prefix.endsWith('/') ? params.data.prefix : params.data.prefix + '/'))
   failurePolicy: Ignore
   reinvocationPolicy: IfNeeded
   variables:
