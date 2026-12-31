@@ -1,0 +1,89 @@
+# 使用 CEL (MutatingAdmissionPolicy) 替换镜像地址，不需要部署 webhook。
+# 要求 Kubernetes >= 1.36
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: repimage
+  namespace: kube-system
+data:
+  # 镜像前缀，可以带路径，例如 harbor.example.com/mirror
+  prefix: m.daocloud.io
+  # 逗号分隔的忽略域名，例如 myregistry.example.com,private.registry.local
+  ignoreDomains: ""
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicy
+metadata:
+  name: repimage
+spec:
+  paramKind:
+    apiVersion: v1
+    kind: ConfigMap
+  matchConstraints:
+    resourceRules:
+    - apiGroups: [""]
+      apiVersions: ["v1"]
+      operations: ["CREATE", "UPDATE"]
+      resources: ["pods"]
+  matchConditions:
+  - name: not-skipped
+    expression: >-
+      object.metadata.?annotations[?'repimage.kubernetes.io/skip'].orValue('') != 'true'
+  failurePolicy: Ignore
+  reinvocationPolicy: IfNeeded
+  variables:
+  - name: prefix
+    expression: params.data.prefix
+  - name: ignoreDomains
+    expression: >-
+      params.data.?ignoreDomains.orValue('').split(',').map(d, d.trim())
+  - name: images
+    expression: >-
+      object.spec.containers.map(c, c.image) +
+      object.spec.?initContainers.orValue([]).map(c, c.image)
+  # 补全成 域名/仓库 的完整形式
+  - name: normalized
+    expression: >-
+      variables.images.map(i, {
+        'from': i,
+        'full': !i.contains('/') ? 'docker.io/library/' + i
+          : !(i.split('/')[0].contains('.') || i.split('/')[0].contains(':') || i.split('/')[0] == 'localhost') ? 'docker.io/' + i
+          : i.split('/')[0] in ['index.docker.io', 'registry-1.docker.io'] ? 'docker.io' + i.substring(i.indexOf('/'))
+          : i
+      })
+  - name: rewritten
+    expression: >-
+      variables.normalized.map(n, {
+        'from': n.from,
+        'to': n.from.startsWith(variables.prefix + '/') ? n.from
+          : n.full.split('/')[0] in variables.ignoreDomains ? n.full
+          : variables.prefix + '/' + n.full
+      })
+  mutations:
+  - patchType: ApplyConfiguration
+    applyConfiguration:
+      # containers 按 name 合并，只会修改 image 字段
+      expression: >-
+        Object{
+          spec: Object.spec{
+            containers: object.spec.containers.map(c, Object.spec.containers{
+              name: c.name,
+              image: variables.rewritten.filter(r, r.from == c.image)[0].to
+            }),
+            initContainers: object.spec.?initContainers.orValue([]).map(c, Object.spec.initContainers{
+              name: c.name,
+              image: variables.rewritten.filter(r, r.from == c.image)[0].to
+            })
+          }
+        }
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: MutatingAdmissionPolicyBinding
+metadata:
+  name: repimage
+spec:
+  policyName: repimage
+  paramRef:
+    name: repimage
+    namespace: kube-system
+    parameterNotFoundAction: Allow
