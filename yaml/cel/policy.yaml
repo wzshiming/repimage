@@ -1,22 +1,27 @@
-# Rewrite pod images with CEL (MutatingAdmissionPolicy), no webhook needed.
-# Requires Kubernetes >= 1.36
+# Rewrites pod images to a mirror without running a webhook.
+# Requires Kubernetes >= 1.36.
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: repimage
   namespace: kube-system
+  labels:
+    app: repimage
 data:
-  # Mirror prefix, may include a path, e.g. harbor.example.com/mirror
-  # An empty value disables rewriting
+  # Prepended to every image, may include a path. Empty disables rewriting.
   prefix: m.daocloud.io
-  # Comma-separated domains to leave unprefixed, e.g. myregistry.example.com,private.registry.local
+  # Comma-separated registries whose images are left untouched.
   ignoreDomains: ""
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingAdmissionPolicy
 metadata:
   name: repimage
+  labels:
+    app: repimage
 spec:
+  failurePolicy: Ignore
+  reinvocationPolicy: IfNeeded
   paramKind:
     apiVersion: v1
     kind: ConfigMap
@@ -28,70 +33,59 @@ spec:
       resources: ["pods"]
   matchConditions:
   - name: not-skipped
-    expression: >-
-      object.metadata.?annotations[?'repimage.kubernetes.io/skip'].orValue('') != 'true'
-  # Skip when every image already has the prefix (or no prefix is set)
+    expression: object.metadata.?annotations[?"repimage.kubernetes.io/skip"].orValue("") != "true"
+  - name: prefix-configured
+    expression: params.data.?prefix.orValue("") != ""
   - name: needs-prefix
     expression: >-
-      params.data.?prefix.orValue('') != '' &&
-      (object.spec.containers.map(c, c.image) +
-      object.spec.?initContainers.orValue([]).map(c, c.image)).exists(i,
-      !i.startsWith(params.data.prefix.endsWith('/') ? params.data.prefix : params.data.prefix + '/'))
-  failurePolicy: Ignore
-  reinvocationPolicy: IfNeeded
+      (object.spec.containers + object.spec.?initContainers.orValue([]))
+      .exists(c, !c.image.startsWith(params.data.prefix + "/"))
   variables:
+  # Always ends with exactly one slash.
   - name: prefix
-    expression: >-
-      params.data.prefix.endsWith('/')
-        ? params.data.prefix.substring(0, params.data.prefix.size() - 1)
-        : params.data.prefix
+    expression: (params.data.prefix + "/").replace("//", "/")
   - name: ignoreDomains
+    expression: params.data.?ignoreDomains.orValue("").split(",").map(d, d.trim())
+  - name: oldContainers
     expression: >-
-      params.data.?ignoreDomains.orValue('').split(',').map(d, d.trim())
+      request.operation == "UPDATE"
+      ? oldObject.spec.containers + oldObject.spec.?initContainers.orValue([])
+      : []
+  # Containers to rewrite. Images an update does not change are left alone,
+  # because changing them would restart the running containers.
+  - name: containers
+    expression: >-
+      (object.spec.containers + object.spec.?initContainers.orValue([]))
+      .filter(c, !c.image.startsWith(variables.prefix))
+      .filter(c, !variables.oldContainers.exists(o, o.name == c.name && o.image == c.image))
+  # Container name -> fully qualified image, e.g. nginx -> docker.io/library/nginx
+  - name: qualifiedImages
+    expression: >-
+      variables.containers.transformMapEntry(i, c, {c.name:
+        !c.image.contains("/") ? "docker.io/library/" + c.image :
+        c.image.matches("^(index|registry-1)[.]docker[.]io/") ? "docker.io/" + c.image.split("/", 2)[1] :
+        c.image.matches("^(localhost|[^/]*[.:][^/]*)/") ? c.image :
+        "docker.io/" + c.image
+      })
+  # Container name -> mirrored image, without the ignored domains
   - name: images
     expression: >-
-      object.spec.containers.map(c, c.image) +
-      object.spec.?initContainers.orValue([]).map(c, c.image)
-  # On UPDATE, images that did not change are kept as they are, so that
-  # editing an existing pod (e.g. its labels) does not restart its containers
-  - name: oldImages
-    expression: >-
-      request.operation != 'UPDATE' ? [] :
-      oldObject.spec.containers.map(c, c.image) +
-      oldObject.spec.?initContainers.orValue([]).map(c, c.image)
-  # Expand to the fully qualified domain/repository form
-  - name: normalized
-    expression: >-
-      variables.images.map(i, {
-        'from': i,
-        'full': !i.contains('/') ? 'docker.io/library/' + i
-          : !(i.split('/')[0].contains('.') || i.split('/')[0].contains(':') || i.split('/')[0] == 'localhost') ? 'docker.io/' + i
-          : i.split('/')[0] in ['index.docker.io', 'registry-1.docker.io'] ? 'docker.io' + i.substring(i.indexOf('/'))
-          : i
-      })
-  - name: rewritten
-    expression: >-
-      variables.normalized.map(n, {
-        'from': n.from,
-        'to': n.from in variables.oldImages || n.from.startsWith(variables.prefix + '/') ? n.from
-          : n.full.split('/')[0] in variables.ignoreDomains ? n.full
-          : variables.prefix + '/' + n.full
-      })
+      variables.qualifiedImages.transformMap(name, image,
+        !(image.split("/")[0] in variables.ignoreDomains),
+        variables.prefix + image
+      )
   mutations:
   - patchType: ApplyConfiguration
     applyConfiguration:
-      # Containers are merged by name, so only the image field changes
       expression: >-
         Object{
           spec: Object.spec{
-            containers: object.spec.containers.map(c, Object.spec.containers{
-              name: c.name,
-              image: variables.rewritten.filter(r, r.from == c.image)[0].to
-            }),
-            initContainers: object.spec.?initContainers.orValue([]).map(c, Object.spec.initContainers{
-              name: c.name,
-              image: variables.rewritten.filter(r, r.from == c.image)[0].to
-            })
+            containers: object.spec.containers
+              .filter(c, c.name in variables.images)
+              .map(c, Object.spec.containers{name: c.name, image: variables.images[c.name]}),
+            initContainers: object.spec.?initContainers.orValue([])
+              .filter(c, c.name in variables.images)
+              .map(c, Object.spec.initContainers{name: c.name, image: variables.images[c.name]})
           }
         }
 ---
@@ -99,6 +93,8 @@ apiVersion: admissionregistration.k8s.io/v1
 kind: MutatingAdmissionPolicyBinding
 metadata:
   name: repimage
+  labels:
+    app: repimage
 spec:
   policyName: repimage
   paramRef:
