@@ -12,6 +12,22 @@ kubectl create -f https://files.m.daocloud.io/github.com/wzshiming/repimage/rele
 kubectl rollout status deployment/repimage -n kube-system
 ```
 
+# 使用 CEL 替换 (不需要 webhook)
+
+Kubernetes 1.36 起可以用 [MutatingAdmissionPolicy](https://kubernetes.io/docs/reference/access-authn-authz/mutating-admission-policy) 直接替换镜像地址，不需要部署服务和证书:
+
+```shell
+kubectl apply -f https://raw.githubusercontent.com/wzshiming/repimage/main/yaml/cel/policy.yaml
+```
+
+前缀和忽略域名在 ConfigMap 中配置，修改后自动生效，只影响之后创建或更新的 Pod:
+
+```shell
+kubectl -n kube-system patch configmap repimage --type merge -p '{"data":{"prefix":"mirror.example.com","ignoreDomains":"private.registry.local"}}'
+```
+
+`repimage.kubernetes.io/skip` annotation 同样生效。和 webhook 二选一即可。
+
 # 使用后效果
 自动替换yaml文件中的镜像地址，例如:
 ```
